@@ -98,13 +98,13 @@ const SEARCH_MANGA_BY_TITLE = gql`
     }
   }
 `;
-app.use(cors());
 
 app.use(cors({
-  origin: '*',  // Explicitly allow all origins
-  methods: ['GET', 'POST', 'PUT', 'DELETE'],  // Allow all common methods
-  credentials: true  // If you need cookies/auth headers
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'DELETE'],
+  credentials: true
 }));
+
 // Function to get manga from AniList by ID
 async function getAniListManga(mangaId) {
   try {
@@ -135,9 +135,9 @@ async function searchAniList(mangaTitle) {
 function titleToSlug(title) {
   return title
     .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, '') // Remove special characters
-    .replace(/\s+/g, '-') // Replace spaces with hyphens
-    .replace(/-+/g, '-') // Replace multiple hyphens with single
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
     .trim();
 }
 
@@ -145,29 +145,59 @@ function titleToSlug(title) {
 function generateSlugVariations(anilistData) {
   const variations = new Set();
   
-  // Add romaji title variations
-  if (anilistData.title.romaji) {
-    variations.add(titleToSlug(anilistData.title.romaji));
-  }
+  // Helper to create multiple slug formats
+  const addVariations = (title) => {
+    if (!title) return;
+    
+    // Standard slug
+    const standardSlug = titleToSlug(title);
+    variations.add(standardSlug);
+    
+    // Remove articles and common words
+    const withoutArticles = title
+      .replace(/^(the|a|an)\s+/i, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, '')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .trim();
+    if (withoutArticles !== standardSlug) {
+      variations.add(withoutArticles);
+    }
+    
+    // Try without special characters but keep spaces as dashes
+    const cleaned = title
+      .toLowerCase()
+      .replace(/['':]/g, '')
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .trim();
+    variations.add(cleaned);
+    
+    // Try with numbers spelled out (if any)
+    const withSpelledNumbers = title
+      .replace(/\b1\b/g, 'one')
+      .replace(/\b2\b/g, 'two')
+      .replace(/\b3\b/g, 'three')
+      .replace(/\b4\b/g, 'four')
+      .replace(/\b5\b/g, 'five');
+    if (withSpelledNumbers !== title) {
+      variations.add(titleToSlug(withSpelledNumbers));
+    }
+  };
   
-  // Add english title variations
-  if (anilistData.title.english) {
-    variations.add(titleToSlug(anilistData.title.english));
-  }
-  
-  // Add native title (if it's romanized)
-  if (anilistData.title.native) {
-    variations.add(titleToSlug(anilistData.title.native));
-  }
+  // Add variations for all title types
+  if (anilistData.title.romaji) addVariations(anilistData.title.romaji);
+  if (anilistData.title.english) addVariations(anilistData.title.english);
+  if (anilistData.title.native) addVariations(anilistData.title.native);
   
   // Add synonyms
   if (anilistData.synonyms && anilistData.synonyms.length > 0) {
-    anilistData.synonyms.forEach(synonym => {
-      variations.add(titleToSlug(synonym));
-    });
+    anilistData.synonyms.forEach(synonym => addVariations(synonym));
   }
   
-  return Array.from(variations);
+  return Array.from(variations).filter(v => v.length > 0);
 }
 
 // Helper function to construct URL from chapterId
@@ -175,7 +205,7 @@ function getChapterUrl(chapterId) {
   return `${BASE_URL}${chapterId}`;
 }
 
-// Function to scrape chapters from a single page
+// Function to scrape chapters from a SINGLE page only
 async function scrapeChaptersFromPage(url, mangaSlug) {
   const response = await axios.get(url, {
     headers: {
@@ -188,23 +218,18 @@ async function scrapeChaptersFromPage(url, mangaSlug) {
   const $ = cheerio.load(response.data);
   const chapters = [];
   
-  // Create a pattern to match (e.g., "chainsaw" or "chainsaw-man")
   const mangaPattern = mangaSlug.toLowerCase().replace(/-/g, '');
 
-  // Find all chapter links
   $('.chapter-item, .chapter, a[href*="/content/"]').each((i, elem) => {
     const href = $(elem).attr('href');
     const text = $(elem).text().trim();
     
     if (href && text && href.includes('/content/') && !href.includes('?')) {
-      // Check if href contains the manga name followed by a number or chapter
       const hrefLower = href.toLowerCase().replace(/-/g, '');
       const titleLower = text.toLowerCase().replace(/\s+/g, '');
       
-      // Match only if the title starts with the manga name pattern
       if (titleLower.includes(mangaPattern) && /\d+/.test(text)) {
         const fullUrl = href.startsWith('http') ? href : `https://www.sailmg.com${href}`;
-        // Extract chapterId from href
         const chapterId = href.split('/content/')[1]?.split('?')[0] || '';
         
         chapters.push({
@@ -217,230 +242,86 @@ async function scrapeChaptersFromPage(url, mangaSlug) {
     }
   });
 
-  // Check for pagination links
+  // Check for pagination info
   const paginationInfo = {
     hasNext: false,
-    nextPageNumber: null,
-    paginationSelectors: []
+    hasPrevious: false,
+    currentPage: null,
+    totalPages: null
   };
 
-  // Try multiple pagination selectors
+  // Extract current page from URL
+  const pageMatch = url.match(/[?&]page=(\d+)/);
+  if (pageMatch) {
+    paginationInfo.currentPage = parseInt(pageMatch[1]);
+  } else {
+    paginationInfo.currentPage = 0;
+  }
+
+  // Check for next page
   const nextSelectors = [
     'a.pager-next',
     '.pager__item--next a',
     'a[rel="next"]',
     '.pager-item.next a',
     'li.next a',
-    '.pagination .next a',
-    'a:contains("Next")',
-    'a:contains("›")',
-    'a:contains("»")'
+    '.pagination .next a'
   ];
 
   for (const selector of nextSelectors) {
     const nextLink = $(selector).first();
-    if (nextLink.length > 0) {
-      const href = nextLink.attr('href');
-      paginationInfo.paginationSelectors.push({ selector, found: true, href });
-      if (href) {
-        paginationInfo.hasNext = true;
-        // Try to extract page number from href
-        const pageMatch = href.match(/[?&]page=(\d+)/);
-        if (pageMatch) {
-          paginationInfo.nextPageNumber = parseInt(pageMatch[1]);
-        }
-        break;
-      }
+    if (nextLink.length > 0 && nextLink.attr('href')) {
+      paginationInfo.hasNext = true;
+      break;
     }
   }
 
-  return { chapters, paginationInfo, $ };
-}
+  // Check for previous page
+  const prevSelectors = [
+    'a.pager-previous',
+    '.pager__item--previous a',
+    'a[rel="prev"]',
+    '.pager-item.previous a',
+    'li.previous a',
+    '.pagination .previous a'
+  ];
 
-// Function to scrape ALL chapters from all pages
-// Find this section in your server.js (around line 200-300)
-// and REPLACE the entire scrapeChapterList function with this:
-
-// Function to scrape ALL chapters from all pages - OPTIMIZED VERSION
-async function scrapeChapterList(url) {
-  try {
-    const urlParts = url.split('/');
-    const mangaSlug = urlParts[urlParts.length - 1].split('?')[0];
-    
-    let allChapters = [];
-    let currentPage = 0;
-    const maxPages = 50; // Reduced from 100
-    let consecutiveEmptyPages = 0;
-
-    console.log(`Starting optimized scrape for: ${mangaSlug}`);
-
-    // Scrape first page
-    const firstPageResult = await scrapeChaptersFromPage(url, mangaSlug);
-    allChapters = firstPageResult.chapters;
-
-    if (allChapters.length === 0) {
-      console.log('No chapters found on first page');
-      return [];
+  for (const selector of prevSelectors) {
+    const prevLink = $(selector).first();
+    if (prevLink.length > 0 && prevLink.attr('href')) {
+      paginationInfo.hasPrevious = true;
+      break;
     }
-
-    console.log(`Page 0: ${allChapters.length} chapters`);
-
-    // If no pagination detected, return early (single page)
-    if (!firstPageResult.paginationInfo.hasNext) {
-      console.log('No pagination detected - single page listing');
-      return allChapters;
-    }
-
-    // Continue with remaining pages
-    currentPage = 1;
-
-    while (currentPage < maxPages && consecutiveEmptyPages < 2) {
-      const pageUrl = `${url}?page=${currentPage}`;
-      
-      try {
-        const { chapters, paginationInfo } = await scrapeChaptersFromPage(pageUrl, mangaSlug);
-        
-        if (chapters.length === 0) {
-          consecutiveEmptyPages++;
-          console.log(`Page ${currentPage}: No chapters found (${consecutiveEmptyPages}/2)`);
-          
-          // Stop if we hit 2 empty pages
-          if (consecutiveEmptyPages >= 2) {
-            console.log('Stopping due to consecutive empty pages');
-            break;
-          }
-        } else {
-          consecutiveEmptyPages = 0;
-          allChapters = allChapters.concat(chapters);
-          console.log(`Page ${currentPage}: ${chapters.length} chapters (Total: ${allChapters.length})`);
-        }
-
-        // Stop if no next page indicator
-        if (!paginationInfo.hasNext) {
-          console.log('No next page indicator, stopping');
-          break;
-        }
-
-        currentPage++;
-        
-        // REDUCED DELAY from 500ms to 150ms (3x faster!)
-        await new Promise(resolve => setTimeout(resolve, 150));
-        
-      } catch (pageError) {
-        console.log(`Error on page ${currentPage}: ${pageError.message}`);
-        consecutiveEmptyPages++;
-        
-        if (consecutiveEmptyPages >= 2) {
-          break;
-        }
-        currentPage++;
-      }
-    }
-
-    console.log(`Finished scraping. Total chapters found: ${allChapters.length}`);
-    return allChapters;
-  } catch (error) {
-    throw new Error(`Failed to scrape chapter list: ${error.message}`);
   }
+
+  return { chapters, paginationInfo };
 }
 
-// OPTIONAL: For MUCH faster scraping, replace the above function with this instead:
-// (Scrapes multiple pages simultaneously)
-
-async function scrapeChapterListFast(url) {
-  try {
-    const urlParts = url.split('/');
-    const mangaSlug = urlParts[urlParts.length - 1].split('?')[0];
-    
-    console.log(`Starting FAST scrape for: ${mangaSlug}`);
-    
-    // Scrape first page to check if manga exists
-    const firstPage = await scrapeChaptersFromPage(url, mangaSlug);
-    
-    if (firstPage.chapters.length === 0) {
-      return [];
-    }
-
-    let allChapters = firstPage.chapters;
-    console.log(`Page 0: ${allChapters.length} chapters`);
-
-    // If no pagination, return early
-    if (!firstPage.paginationInfo.hasNext) {
-      console.log('Single page listing');
-      return allChapters;
-    }
-
-    // Scrape pages 1-19 in parallel (5 at a time)
-    const maxConcurrent = 5;
-    const maxPages = 20;
-    
-    for (let startPage = 1; startPage < maxPages; startPage += maxConcurrent) {
-      const pagesToScrape = [];
-      
-      for (let i = 0; i < maxConcurrent && (startPage + i) < maxPages; i++) {
-        pagesToScrape.push(startPage + i);
-      }
-      
-      console.log(`Scraping pages ${pagesToScrape.join(', ')} in parallel...`);
-      
-      const promises = pagesToScrape.map(pageNum =>
-        scrapeChaptersFromPage(`${url}?page=${pageNum}`, mangaSlug)
-          .then(result => ({ pageNum, ...result }))
-          .catch(err => ({ pageNum, chapters: [], error: err.message }))
-      );
-      
-      const results = await Promise.all(promises);
-      
-      let foundChapters = false;
-      results.forEach(result => {
-        if (result.chapters.length > 0) {
-          allChapters = allChapters.concat(result.chapters);
-          foundChapters = true;
-          console.log(`Page ${result.pageNum}: ${result.chapters.length} chapters (Total: ${allChapters.length})`);
-        }
-      });
-      
-      // Stop if no chapters found in this batch
-      if (!foundChapters) {
-        console.log('No more chapters found, stopping');
-        break;
-      }
-      
-      // Brief pause between batches
-      await new Promise(resolve => setTimeout(resolve, 300));
-    }
-    
-    console.log(`Total chapters: ${allChapters.length}`);
-    return allChapters;
-  } catch (error) {
-    throw new Error(`Failed to scrape chapter list: ${error.message}`);
-  }
-}
-
-// TO USE THE FAST VERSION:
-// In your /chapters and /chapters-by-slug endpoints, change:
-//   const chapters = await scrapeChapterList(targetUrl);
-// to:
-//   const chapters = await scrapeChapterListFast(targetUrl);
-// Function to try finding chapters with different slug variations
-async function findChaptersWithVariations(slugVariations) {
+// Function to find the working slug for a manga
+async function findWorkingSlug(slugVariations) {
   for (const slug of slugVariations) {
     try {
-      console.log(`Trying slug: ${slug}`);
+      console.log(`Testing slug: ${slug}`);
       const url = getChapterUrl(slug);
-      const chapters = await scrapeChapterList(url);
       
-      if (chapters.length > 0) {
-        console.log(`Success! Found ${chapters.length} chapters with slug: ${slug}`);
-        return { chapters, usedSlug: slug };
+      const headResponse = await axios.head(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Referer': 'https://www.sailmg.com/'
+        },
+        timeout: 5000
+      });
+      
+      if (headResponse.status === 200) {
+        console.log(`✓ Found working slug: ${slug}`);
+        return slug;
       }
-    } catch (error) {
-      console.log(`Failed with slug ${slug}: ${error.message}`);
+    } catch (e) {
       continue;
     }
   }
   
-  return { chapters: [], usedSlug: null };
+  return null;
 }
 
 // Function to scrape manga images
@@ -459,22 +340,18 @@ async function scrapeMangaImages(url) {
     const $ = cheerio.load(response.data);
     const images = [];
 
-    // Method 1: Extract from Drupal.settings.showmanga.paths (sailmg.com specific)
+    // Method 1: Extract from Drupal.settings.showmanga.paths
     $('script').each((i, elem) => {
       const scriptContent = $(elem).html();
       if (scriptContent && scriptContent.includes('Drupal.settings')) {
         try {
-          // Find the Drupal.settings object
           const drupalMatch = scriptContent.match(/jQuery\.extend\(Drupal\.settings,\s*({[\s\S]*?})\);/);
           if (drupalMatch) {
-            // Parse the JSON object
             const settingsJson = drupalMatch[1];
             const settings = JSON.parse(settingsJson);
             
-            // Check if showmanga paths exist
             if (settings.showmanga && settings.showmanga.paths && Array.isArray(settings.showmanga.paths)) {
               settings.showmanga.paths.forEach((path, idx) => {
-                // Filter out non-image entries (like HTML ads)
                 if (typeof path === 'string' && path.startsWith('http') && /\.(jpg|jpeg|png|gif|webp)$/i.test(path)) {
                   images.push({
                     index: idx,
@@ -485,20 +362,18 @@ async function scrapeMangaImages(url) {
                 }
               });
               
-              // If we found images, stop searching
               if (images.length > 0) {
-                return false; // break the loop
+                return false;
               }
             }
           }
         } catch (e) {
-          // JSON parsing failed, continue to other methods
           console.error('Failed to parse Drupal settings:', e.message);
         }
       }
     });
 
-    // Method 2: Find manga images with 'name' attribute (backup method)
+    // Method 2: Find manga images with 'name' attribute
     if (images.length === 0) {
       $('img[name]').each((i, elem) => {
         const src = $(elem).attr('src');
@@ -517,12 +392,11 @@ async function scrapeMangaImages(url) {
       });
     }
 
-    // Method 3: Find images in script tags (general fallback)
+    // Method 3: Find images in script tags
     if (images.length === 0) {
       $('script').each((i, elem) => {
         const scriptContent = $(elem).html();
         if (scriptContent) {
-          // Look for array patterns
           const arrayMatch = scriptContent.match(/\[[\s\S]*?\]/g);
           if (arrayMatch) {
             arrayMatch.forEach(arr => {
@@ -546,7 +420,6 @@ async function scrapeMangaImages(url) {
       });
     }
 
-    // Reindex to ensure sequential ordering
     images.forEach((img, idx) => {
       img.index = idx;
     });
@@ -576,60 +449,43 @@ async function downloadImageToBuffer(imageUrl) {
   }
 }
 
-// Function to download image to file (server-side)
-async function downloadImage(imageUrl, outputPath) {
-  try {
-    const response = await axios.get(imageUrl, {
-      responseType: 'arraybuffer',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://www.sailmg.com/'
-      },
-      timeout: 30000
-    });
-
-    fs.writeFileSync(outputPath, response.data);
-    return true;
-  } catch (error) {
-    console.error(`Failed to download ${imageUrl}:`, error.message);
-    return false;
-  }
-}
-
 // Routes
 
 // Home route
 app.get('/', (req, res) => {
   res.json({
-    message: 'Manga Scraper API - Enhanced with AniList Integration',
+    message: 'Manga Scraper API - Manual Pagination Mode',
     endpoints: {
-      'GET /chapters': '📚 Get chapter list from AniList ID or manga slug',
+      'GET /chapters': '📚 Get chapter list with manual pagination',
       'GET /download': '🔥 Download all images as ZIP',
       'GET /read': '📖 Read manga images (JSON response)',
-      'GET /download-server': '💾 Download to server folder',
+      'GET /download-chapter': '💾 Download to server folder',
+      'GET /download-multiple-chapters': '📦 Download multiple chapters as ZIP',
       'GET /debug': '🔍 Get raw HTML for debugging',
       'GET /anilist': '🔍 Search AniList by title'
     },
     example: {
-      chaptersById: '/chapters?mangaId=21 (AniList ID)',
-      chaptersBySlug: '/chapters?mangaId=one-piece (sailmg slug)',
-      anilistSearch: '/anilist?title=one piece',
-      download: '/download?chapterId=kingdom-854',
-      read: '/read?chapterId=kingdom-854'
+      chaptersById: '/chapters?mangaId=125828&page=1',
+      chaptersBySlug: '/chapters?mangaId=sakamoto-days&page=0',
+      anilistSearch: '/anilist?title=sakamoto days',
+      download: '/download?chapterId=sakamoto-days-186',
+      read: '/read?chapterId=sakamoto-days-186',
+      downloadMultiple: '/download-multiple-chapters?chapterIds=sakamoto-days-186,sakamoto-days-187&folderName=Sakamoto'
     }
   });
 });
 
-// Get chapter list - Enhanced with AniList support
+// Get chapter list - Manual pagination with AniList support
 app.get('/chapters', async (req, res) => {
-  const { mangaId, url } = req.query;
+  const { mangaId, page = 0 } = req.query;
   
-  if (!mangaId && !url) {
+  if (!mangaId) {
     return res.status(400).json({ 
-      error: 'mangaId or url parameter is required',
+      error: 'mangaId parameter is required',
       examples: [
-        '/chapters?mangaId=21 (AniList ID)',
-        '/chapters?mangaId=one-piece (sailmg slug)'
+        '/chapters?mangaId=125828&page=1 (AniList ID with page)',
+        '/chapters?mangaId=sakamoto-days&page=0 (slug with page)',
+        '/chapters?mangaId=125828 (defaults to page 0)'
       ]
     });
   }
@@ -638,12 +494,12 @@ app.get('/chapters', async (req, res) => {
     let anilistData = null;
     let chapters = [];
     let usedSlug = null;
+    let paginationInfo = null;
     
-    // Check if mangaId is a number (AniList ID) or string (sailmg slug)
-    const isAniListId = mangaId && /^\d+$/.test(mangaId);
+    const isAniListId = /^\d+$/.test(mangaId);
+    const pageNum = parseInt(page);
     
     if (isAniListId) {
-      // Fetch from AniList
       console.log(`Fetching manga info from AniList ID: ${mangaId}`);
       anilistData = await getAniListManga(mangaId);
       
@@ -654,30 +510,48 @@ app.get('/chapters', async (req, res) => {
         });
       }
       
-      // Generate slug variations and try to find chapters
       const slugVariations = generateSlugVariations(anilistData);
       console.log(`Generated slug variations: ${slugVariations.join(', ')}`);
       
-      const result = await findChaptersWithVariations(slugVariations);
-      chapters = result.chapters;
-      usedSlug = result.usedSlug;
+      usedSlug = await findWorkingSlug(slugVariations);
       
+      if (!usedSlug) {
+        return res.status(404).json({
+          success: false,
+          error: 'Could not find manga on sailmg.com with any slug variation',
+          anilist: anilistData,
+          triedSlugs: slugVariations
+        });
+      }
     } else {
-      // Use direct slug or URL
-      const targetUrl = url || getChapterUrl(mangaId);
-      chapters = await scrapeChapterList(targetUrl);
-      usedSlug = mangaId || targetUrl.split('/').pop();
+      usedSlug = mangaId;
     }
+    
+    // Build URL with page parameter
+    const baseUrl = getChapterUrl(usedSlug);
+    const url = pageNum > 0 ? `${baseUrl}?page=${pageNum}` : baseUrl;
+    
+    console.log(`Scraping page ${pageNum} from: ${url}`);
+    
+    const result = await scrapeChaptersFromPage(url, usedSlug);
+    chapters = result.chapters;
+    paginationInfo = result.paginationInfo;
     
     res.json({
       success: true,
       anilist: anilistData,
       sailmg: {
         slug: usedSlug,
-        chapterCount: chapters.length,
-        chapters: chapters
-      },
-      note: chapters.length === 0 ? 'No chapters found. The manga might not be available on sailmg.com' : null
+        currentPage: pageNum,
+        chaptersOnPage: chapters.length,
+        chapters: chapters,
+        pagination: {
+          hasNext: paginationInfo.hasNext,
+          hasPrevious: paginationInfo.hasPrevious,
+          nextPageUrl: paginationInfo.hasNext ? `/chapters?mangaId=${mangaId}&page=${pageNum + 1}` : null,
+          previousPageUrl: paginationInfo.hasPrevious && pageNum > 0 ? `/chapters?mangaId=${mangaId}&page=${pageNum - 1}` : null
+        }
+      }
     });
   } catch (error) {
     res.status(500).json({
@@ -693,7 +567,7 @@ app.get('/anilist', async (req, res) => {
   
   if (!title) {
     return res.status(400).json({ 
-      error: 'title parameter is required. Example: /anilist?title=one piece' 
+      error: 'title parameter is required. Example: /anilist?title=sakamoto days' 
     });
   }
 
@@ -720,28 +594,18 @@ app.get('/anilist', async (req, res) => {
   }
 });
 
-// Download as ZIP file (now using chapterId)
+// Download as ZIP file
 app.get('/download', async (req, res) => {
-  const { chapterId, url } = req.query;
+  const { chapterId } = req.query;
   
-  // Support both chapterId and url (for backward compatibility)
-  let targetUrl;
-  let chapterName;
-  
-  if (chapterId) {
-    targetUrl = getChapterUrl(chapterId);
-    chapterName = chapterId;
-  } else if (url) {
-    targetUrl = url;
-    const urlParts = url.split('/');
-    chapterName = urlParts[urlParts.length - 1] || 'manga-chapter';
-  } else {
+  if (!chapterId) {
     return res.status(400).json({ 
-      error: 'chapterId parameter is required. Example: /download?chapterId=kingdom-854' 
+      error: 'chapterId parameter is required. Example: /download?chapterId=sakamoto-days-186' 
     });
   }
 
   try {
+    const targetUrl = getChapterUrl(chapterId);
     console.log(`Starting download for: ${targetUrl}`);
     const images = await scrapeMangaImages(targetUrl);
     
@@ -754,18 +618,15 @@ app.get('/download', async (req, res) => {
 
     console.log(`Found ${images.length} images, creating ZIP...`);
 
-    const zipFilename = `${chapterName}.zip`;
+    const zipFilename = `${chapterId}.zip`;
 
-    // Set response headers for file download
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
 
-    // Create archive
     const archive = archiver('zip', {
-      zlib: { level: 9 } // Maximum compression
+      zlib: { level: 9 }
     });
 
-    // Handle archive errors
     archive.on('error', (err) => {
       console.error('Archive error:', err);
       if (!res.headersSent) {
@@ -773,13 +634,11 @@ app.get('/download', async (req, res) => {
       }
     });
 
-    // Pipe archive to response
     archive.pipe(res);
 
-    // Download and add each image to the archive
     for (let i = 0; i < images.length; i++) {
       const img = images[i];
-      const filename = `${chapterName}/page_${String(i + 1).padStart(3, '0')}${path.extname(img.fullUrl) || '.jpg'}`;
+      const filename = `${chapterId}/page_${String(i + 1).padStart(3, '0')}${path.extname(img.fullUrl) || '.jpg'}`;
       
       console.log(`Downloading ${i + 1}/${images.length}: ${filename}`);
       
@@ -791,18 +650,15 @@ app.get('/download', async (req, res) => {
         console.error(`Failed to download image ${i + 1}`);
       }
 
-      // Small delay to avoid overwhelming the server
       await new Promise(resolve => setTimeout(resolve, 300));
     }
 
-    // Finalize the archive
     await archive.finalize();
     console.log('ZIP download complete!');
 
   } catch (error) {
     console.error('Download error:', error);
     
-    // Check if headers were already sent
     if (!res.headersSent) {
       res.status(500).json({
         success: false,
@@ -812,28 +668,23 @@ app.get('/download', async (req, res) => {
   }
 });
 
-// Read manga images (renamed from /scrape)
+// Read manga images
 app.get('/read', async (req, res) => {
-  const { chapterId, url } = req.query;
+  const { chapterId } = req.query;
   
-  // Support both chapterId and url (for backward compatibility)
-  let targetUrl;
-  if (chapterId) {
-    targetUrl = getChapterUrl(chapterId);
-  } else if (url) {
-    targetUrl = url;
-  } else {
+  if (!chapterId) {
     return res.status(400).json({ 
-      error: 'chapterId parameter is required. Example: /read?chapterId=kingdom-854' 
+      error: 'chapterId parameter is required. Example: /read?chapterId=sakamoto-days-186' 
     });
   }
 
   try {
+    const targetUrl = getChapterUrl(chapterId);
     const images = await scrapeMangaImages(targetUrl);
     
     res.json({
       success: true,
-      chapterId: chapterId || targetUrl.split('/').pop(),
+      chapterId: chapterId,
       count: images.length,
       images: images,
       tip: images.length === 0 ? 'Try the /debug endpoint to see the raw HTML and Drupal settings' : null
@@ -846,28 +697,19 @@ app.get('/read', async (req, res) => {
   }
 });
 
-// Download to server folder (updated to use chapterId)
-app.get('/download-server', async (req, res) => {
-  const { chapterId, url } = req.query;
+// Download chapter to server as ZIP file
+app.get('/download-chapter', async (req, res) => {
+  const { chapterId } = req.query;
   
-  // Support both chapterId and url (for backward compatibility)
-  let targetUrl;
-  let chapterName;
-  
-  if (chapterId) {
-    targetUrl = getChapterUrl(chapterId);
-    chapterName = chapterId;
-  } else if (url) {
-    targetUrl = url;
-    const urlParts = url.split('/');
-    chapterName = urlParts[urlParts.length - 1] || 'manga-chapter';
-  } else {
+  if (!chapterId) {
     return res.status(400).json({ 
-      error: 'chapterId parameter is required. Example: /download-server?chapterId=kingdom-854' 
+      error: 'chapterId parameter is required. Example: /download-chapter?chapterId=sakamoto-days-186' 
     });
   }
 
   try {
+    const targetUrl = getChapterUrl(chapterId);
+    console.log(`Starting server download for: ${targetUrl}`);
     const images = await scrapeMangaImages(targetUrl);
     
     if (images.length === 0) {
@@ -878,44 +720,93 @@ app.get('/download-server', async (req, res) => {
       });
     }
 
-    const outputDir = path.join('./downloads', chapterName);
-
-    // Create directory if it doesn't exist
-    if (!fs.existsSync(outputDir)) {
-      fs.mkdirSync(outputDir, { recursive: true });
+    // Create downloads directory if it doesn't exist
+    const downloadsDir = './downloads';
+    if (!fs.existsSync(downloadsDir)) {
+      fs.mkdirSync(downloadsDir, { recursive: true });
     }
+
+    const zipFilename = `${chapterId}.zip`;
+    const zipPath = path.join(downloadsDir, zipFilename);
+
+    console.log(`Creating ZIP file: ${zipPath}`);
+
+    // Create a file to stream archive data to
+    const output = fs.createWriteStream(zipPath);
+    const archive = archiver('zip', {
+      zlib: { level: 9 }
+    });
+
+    // Listen for all archive data to be written
+    const archivePromise = new Promise((resolve, reject) => {
+      output.on('close', () => {
+        console.log(`Archive created: ${archive.pointer()} total bytes`);
+        resolve();
+      });
+
+      archive.on('error', (err) => {
+        reject(err);
+      });
+
+      output.on('error', (err) => {
+        reject(err);
+      });
+    });
+
+    // Pipe archive data to the file
+    archive.pipe(output);
 
     const downloadResults = [];
 
     for (let i = 0; i < images.length; i++) {
       const img = images[i];
-      const filename = `page_${String(i + 1).padStart(3, '0')}${path.extname(img.fullUrl) || '.jpg'}`;
-      const filepath = path.join(outputDir, filename);
+      const filename = `${chapterId}/page_${String(i + 1).padStart(3, '0')}${path.extname(img.fullUrl) || '.jpg'}`;
       
       console.log(`Downloading ${i + 1}/${images.length}: ${img.fullUrl}`);
-      const success = await downloadImage(img.fullUrl, filepath);
       
-      downloadResults.push({
-        index: i + 1,
-        url: img.fullUrl,
-        saved: success,
-        path: success ? filepath : null
-      });
+      const imageBuffer = await downloadImageToBuffer(img.fullUrl);
+      
+      if (imageBuffer) {
+        archive.append(imageBuffer, { name: filename });
+        downloadResults.push({
+          index: i + 1,
+          url: img.fullUrl,
+          saved: true,
+          filename: filename
+        });
+      } else {
+        console.error(`Failed to download image ${i + 1}`);
+        downloadResults.push({
+          index: i + 1,
+          url: img.fullUrl,
+          saved: false,
+          filename: filename
+        });
+      }
 
-      // Small delay to avoid overwhelming the server
-      await new Promise(resolve => setTimeout(resolve, 500));
+      await new Promise(resolve => setTimeout(resolve, 300));
     }
+
+    // Finalize the archive
+    await archive.finalize();
+    await archivePromise;
+
+    console.log('ZIP file created successfully!');
 
     res.json({
       success: true,
-      chapterId: chapterName,
-      folder: outputDir,
+      chapterId: chapterId,
+      zipFile: zipPath,
+      zipFilename: zipFilename,
+      fileSize: fs.statSync(zipPath).size,
+      fileSizeMB: (fs.statSync(zipPath).size / (1024 * 1024)).toFixed(2),
       totalImages: images.length,
       downloaded: downloadResults.filter(r => r.saved).length,
       failed: downloadResults.filter(r => !r.saved).length,
       results: downloadResults
     });
   } catch (error) {
+    console.error('Server download error:', error);
     res.status(500).json({
       success: false,
       error: error.message
@@ -923,23 +814,136 @@ app.get('/download-server', async (req, res) => {
   }
 });
 
-// Debug endpoint (updated to use chapterId)
-app.get('/debug', async (req, res) => {
-  const { chapterId, url } = req.query;
+// Download multiple chapters as ZIP file
+app.get('/download-multiple-chapters', async (req, res) => {
+  const { chapterIds, folderName } = req.query;
   
-  // Support both chapterId and url (for backward compatibility)
-  let targetUrl;
-  if (chapterId) {
-    targetUrl = getChapterUrl(chapterId);
-  } else if (url) {
-    targetUrl = url;
-  } else {
+  if (!chapterIds) {
     return res.status(400).json({ 
-      error: 'chapterId parameter is required. Example: /debug?chapterId=kingdom-854' 
+      error: 'chapterIds parameter is required. Example: /download-multiple-chapters?chapterIds=sakamoto-days-186,sakamoto-days-187&folderName=Sakamoto' 
     });
   }
 
   try {
+    const chapterList = chapterIds.split(',').map(id => id.trim()).filter(id => id);
+    
+    if (chapterList.length === 0) {
+      return res.status(400).json({
+        error: 'No valid chapter IDs provided'
+      });
+    }
+
+    console.log(`Starting download for ${chapterList.length} chapters...`);
+
+    const zipFilename = folderName ? `${folderName}.zip` : `chapters_${Date.now()}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+
+    const archive = archiver('zip', {
+      zlib: { level: 9 }
+    });
+
+    archive.on('error', (err) => {
+      console.error('Archive error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    archive.pipe(res);
+
+    const downloadSummary = [];
+
+    for (let chapterIndex = 0; chapterIndex < chapterList.length; chapterIndex++) {
+      const chapterId = chapterList[chapterIndex];
+      const targetUrl = getChapterUrl(chapterId);
+      
+      console.log(`\n[${chapterIndex + 1}/${chapterList.length}] Processing chapter: ${chapterId}`);
+      
+      try {
+        const images = await scrapeMangaImages(targetUrl);
+        
+        if (images.length === 0) {
+          console.log(`No images found for ${chapterId}`);
+          downloadSummary.push({
+            chapterId,
+            success: false,
+            imagesDownloaded: 0,
+            error: 'No images found'
+          });
+          continue;
+        }
+
+        console.log(`Found ${images.length} images for ${chapterId}`);
+        
+        let successCount = 0;
+        
+        for (let i = 0; i < images.length; i++) {
+          const img = images[i];
+          const filename = `${folderName || 'chapters'}/${chapterId}/page_${String(i + 1).padStart(3, '0')}${path.extname(img.fullUrl) || '.jpg'}`;
+          
+          console.log(`  Downloading ${i + 1}/${images.length}: ${filename}`);
+          
+          const imageBuffer = await downloadImageToBuffer(img.fullUrl);
+          
+          if (imageBuffer) {
+            archive.append(imageBuffer, { name: filename });
+            successCount++;
+          } else {
+            console.error(`  Failed to download image ${i + 1}`);
+          }
+
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+
+        downloadSummary.push({
+          chapterId,
+          success: true,
+          totalImages: images.length,
+          imagesDownloaded: successCount,
+          imagesFailed: images.length - successCount
+        });
+
+      } catch (error) {
+        console.error(`Error processing ${chapterId}:`, error.message);
+        downloadSummary.push({
+          chapterId,
+          success: false,
+          error: error.message
+        });
+      }
+    }
+
+    await archive.finalize();
+    
+    const totalImages = downloadSummary.reduce((sum, chapter) => sum + (chapter.imagesDownloaded || 0), 0);
+    console.log(`\n✅ ZIP download complete! Total images: ${totalImages}`);
+
+  } catch (error) {
+    console.error('Download error:', error);
+    
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        error: error.message
+      });
+    }
+  }
+});
+
+// Debug endpoint
+app.get('/debug', async (req, res) => {
+  const { chapterId } = req.query;
+  
+  if (!chapterId) {
+    return res.status(400).json({ 
+      error: 'chapterId parameter is required. Example: /debug?chapterId=sakamoto-days-186' 
+    });
+  }
+
+  try {
+    const targetUrl = getChapterUrl(chapterId);
     const response = await axios.get(targetUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -949,7 +953,6 @@ app.get('/debug', async (req, res) => {
 
     const $ = cheerio.load(response.data);
     
-    // Extract Drupal settings
     let drupalSettings = null;
     $('script').each((i, elem) => {
       const scriptContent = $(elem).html();
@@ -977,7 +980,7 @@ app.get('/debug', async (req, res) => {
 
     res.json({
       success: true,
-      chapterId: chapterId || targetUrl.split('/').pop(),
+      chapterId: chapterId,
       url: targetUrl,
       htmlLength: response.data.length,
       drupalSettings: drupalSettings,
@@ -993,33 +996,24 @@ app.get('/debug', async (req, res) => {
   }
 });
 
-// Legacy /scrape endpoint (redirects to /read for backward compatibility)
-app.get('/scrape', async (req, res) => {
-  const { url } = req.query;
-  
-  if (url) {
-    const urlParts = url.split('/');
-    const chapterId = urlParts[urlParts.length - 1];
-    return res.redirect(`/read?chapterId=${chapterId}`);
-  }
-  
-  return res.status(400).json({ 
-    error: 'This endpoint is deprecated. Please use /read?chapterId=kingdom-854 instead' 
-  });
-});
-
 // Start server
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
-  console.log(`\n🎯 AniList Integration:`);
-  console.log(`   http://localhost:${PORT}/chapters?mangaId=21 (One Piece by AniList ID)`);
-  console.log(`   http://localhost:${PORT}/anilist?title=one piece`);
-  console.log(`\n📚 Traditional endpoints:`);
-  console.log(`   http://localhost:${PORT}/chapters?mangaId=one-piece`);
-  console.log(`📦 Download as ZIP: http://localhost:${PORT}/download?chapterId=kingdom-854`);
-  console.log(`📖 Read chapter: http://localhost:${PORT}/read?chapterId=kingdom-854`);
-  console.log(`💾 Save to server: http://localhost:${PORT}/download-server?chapterId=kingdom-854`);
-  console.log(`🔍 Debug: http://localhost:${PORT}/debug?chapterId=kingdom-854`);
+  console.log(`\n🎯 Manual Pagination Mode:`);
+  console.log(`   http://localhost:${PORT}/chapters?mangaId=125828&page=0`);
+  console.log(`   http://localhost:${PORT}/chapters?mangaId=125828&page=1`);
+  console.log(`   http://localhost:${PORT}/chapters?mangaId=sakamoto-days&page=0`);
+  console.log(`\n🔍 Search AniList:`);
+  console.log(`   http://localhost:${PORT}/anilist?title=sakamoto days`);
+  console.log(`\n📦 Download chapters:`);
+  console.log(`   http://localhost:${PORT}/download?chapterId=sakamoto-days-186`);
+  console.log(`   http://localhost:${PORT}/download-multiple-chapters?chapterIds=sakamoto-days-186,sakamoto-days-187&folderName=Sakamoto`);
+  console.log(`\n📖 Read chapter:`);
+  console.log(`   http://localhost:${PORT}/read?chapterId=sakamoto-days-186`);
+  console.log(`\n💾 Save to server:`);
+  console.log(`   http://localhost:${PORT}/download-chapter?chapterId=sakamoto-days-186`);
+  console.log(`\n🔍 Debug:`);
+  console.log(`   http://localhost:${PORT}/debug?chapterId=sakamoto-days-186`);
 });
 
 module.exports = app;
